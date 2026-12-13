@@ -51,6 +51,7 @@ async def test_default_startup_preserves_other_middleware(
                 "AccountAuthorityMiddleware",
                 "_HttpMetricsMiddleware",
                 "WebSocketOriginMiddleware",
+                "ClientCapabilitiesMiddleware",
                 "_WebSocketMetricsMiddleware",
                 "PollSingleFlightMiddleware",
             ],
