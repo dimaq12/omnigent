@@ -29,9 +29,11 @@ afterEach(() => {
 
 function Panel({
   canEdit,
+  canManage,
   selectedPath = null,
 }: {
   canEdit: boolean;
+  canManage: boolean;
   selectedPath?: string | null;
 }) {
   const [path, setPath] = useState(selectedPath);
@@ -41,6 +43,7 @@ function Panel({
       <FactoryProjectMemory
         projectId="example-project"
         canEdit={canEdit}
+        canManage={canManage}
         selectedPath={path}
         onSelectPath={setPath}
         onClose={vi.fn()}
@@ -50,11 +53,11 @@ function Panel({
   );
 }
 
-function mount(canEdit: boolean, selectedPath: string | null = null) {
+function mount(canEdit: boolean, selectedPath: string | null = null, canManage = true) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const view = render(
     <QueryClientProvider client={client}>
-      <Panel canEdit={canEdit} selectedPath={selectedPath} />
+      <Panel canEdit={canEdit} canManage={canManage} selectedPath={selectedPath} />
     </QueryClientProvider>,
   );
   return { ...view, client };
@@ -304,6 +307,8 @@ function serveTree(
       deleted.push(url.searchParams.get("path")!);
       return Response.json({ deleted: true });
     }
+    const entryPath = url.searchParams.get("path");
+    if (entryPath !== null) return Response.json({ path: entryPath, text: "Note" });
     const prefix = url.searchParams.get("path_prefix")!;
     return Response.json({
       entries: listings[prefix].map((path) => ({ path })),
@@ -453,4 +458,93 @@ it.each([false, true])("keeps personal controls out and respects canEdit=%s", as
   expect(screen.queryByRole("button", { name: "New memory" }) !== null).toBe(canEdit);
   expect(screen.queryByRole("switch")).toBeNull();
   expect(screen.queryByText(/import-memory/)).toBeNull();
+});
+
+it.each([
+  { path: rolePath, canManage: false, editable: false },
+  { path: sharedPath, canManage: false, editable: true },
+  { path: rolePath, canManage: true, editable: true },
+])(
+  "gates entry controls for $path with canManage=$canManage",
+  async ({ path, canManage, editable }) => {
+    vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
+      const url = new URL(String(input), "https://example.test");
+      if (url.pathname === `${base}/entry`) return Response.json({ path, text: "Saved note" });
+      return Response.json({ entries: [{ path }], next_page_token: null });
+    });
+    mount(true, path, canManage);
+    expect(await screen.findByText("Saved note", { selector: "pre" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: `Edit ${path}` }) !== null).toBe(editable);
+    const parts = path.split("/").filter(Boolean);
+    for (const name of parts.slice(0, -1)) {
+      // oxlint-disable-next-line no-await-in-loop -- child folders need their parent opened first.
+      fireEvent.click(await screen.findByRole("button", { name, expanded: false }));
+    }
+    expect(screen.queryByRole("checkbox", { name: `Select ${path}` }) !== null).toBe(editable);
+    const selectShown = screen.getByRole("checkbox", { name: "Select all shown" });
+    expect(selectShown).toHaveProperty("disabled", !editable);
+    if (editable) fireEvent.click(selectShown);
+    expect(screen.getByRole("button", { name: "Delete selected memories" })).toHaveProperty(
+      "disabled",
+      !editable,
+    );
+  },
+);
+
+it("limits new entries and bulk deletion to writable paths", async () => {
+  const deleted: string[] = [];
+  serveTree({ ...treeListings, "/identities/reviewer": [rolePath] }, deleted);
+  const { client, rerender } = mount(true, rolePath);
+  const manage = (canManage: boolean) =>
+    rerender(
+      <QueryClientProvider client={client}>
+        <Panel canEdit canManage={canManage} selectedPath={rolePath} />
+      </QueryClientProvider>,
+    );
+  fireEvent.click(await screen.findByRole("button", { name: "project" }));
+  fireEvent.click(await screen.findByRole("button", { name: "identities" }));
+  fireEvent.click(await screen.findByRole("button", { name: "reviewer" }));
+  expect(await screen.findByRole("button", { name: "checkpoint" })).toBeVisible();
+  fireEvent.click(screen.getByRole("checkbox", { name: "Select all shown" }));
+  expect(screen.getByText("2 selected across pages")).toBeVisible();
+  // Manager access ends while the dialog is open, so only the shared entry is deleted.
+  manage(false);
+  expect(screen.queryByRole("checkbox", { name: `Select ${rolePath}` })).toBeNull();
+  expect(screen.getByText("1 selected across pages")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Delete selected memories" }));
+  fireEvent.click(screen.getByRole("button", { name: "Delete memories" }));
+  expect(await screen.findByText("1 removed or already absent.")).toBeVisible();
+  expect(deleted).toEqual([sharedPath]);
+  // The role entry was never sent, so it stays selected and open.
+  expect(screen.getByLabelText("Selected memory")).toHaveTextContent(rolePath);
+  expect(screen.getByRole("heading", { name: rolePath })).toBeVisible();
+  manage(true);
+  expect(screen.getByRole("checkbox", { name: `Select ${rolePath}` })).toBeChecked();
+  expect(screen.getByText("1 selected across pages")).toBeVisible();
+  manage(false);
+  const memories = new Map([[rolePath, "Role note"]]);
+  vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+    const url = new URL(String(input), "https://example.test");
+    if (init?.method === "PUT") {
+      const { path, text } = JSON.parse(String(init.body));
+      memories.set(path, text);
+      return Response.json({ path, text });
+    }
+    const path = url.searchParams.get("path")!;
+    return memories.has(path)
+      ? Response.json({ path, text: memories.get(path) })
+      : Response.json({}, { status: 404 });
+  });
+  fireEvent.click(screen.getByRole("button", { name: "New memory" }));
+  const creator = within(screen.getByRole("dialog", { name: "New memory" }));
+  const save = creator.getByRole("button", { name: "Save memory" });
+  for (const path of ["/identities", "/identities/reviewer", rolePath]) {
+    fireEvent.change(creator.getByLabelText("Path"), { target: { value: path } });
+    expect(save).toBeDisabled();
+    // oxlint-disable-next-line no-await-in-loop -- a submission must settle before its path changes.
+    await act(async () => fireEvent.submit(save.closest("form")!));
+  }
+  fireEvent.change(creator.getByLabelText("Path"), { target: { value: "/project/new-note" } });
+  expect(save).toBeEnabled();
+  expect([...memories]).toEqual([[rolePath, "Role note"]]);
 });

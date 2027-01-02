@@ -1,7 +1,6 @@
 // Guards Factory flows and bounded sharing through real hooks and HTTP adapters.
 import { useState, type ReactNode } from "react";
 import { Toaster, toast } from "sonner";
-import { MANAGED_CONNECTION_MESSAGE } from "@/hooks/useFactoryWatcher";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
@@ -103,6 +102,10 @@ const REPLIES = {
   post_as_bot: false,
   post_as_bot_available: false,
 };
+// A Slack link's health as its manager reads it.
+const HEALTHY = { state: "healthy", action: null, reason: null } as const;
+const PAUSED = { ...HEALTHY, state: "paused" } as const;
+const NEEDS_REPAIR = { state: "needs_repair", action: "repair_watcher", reason: null } as const;
 const PERSON = "reader@example.com";
 const PR = "https://github.com/example/repo/pull/7";
 const INFO = {
@@ -210,7 +213,7 @@ function serve({
     agents: [{ id: "intake-agent", name: "intake", harness: null as string | null, skills: [] }],
     ownedProjects: [{ id: PROJECT_ID, name: "Payments" }] as ProjectSummary[],
     permissionLevel: LEVEL_MANAGE,
-    creatorControls: undefined as boolean | undefined,
+    creatorControls: false as boolean | undefined,
     slackLinkError: null as string | null,
     settingsGate: null as Promise<void> | null,
     projectSaveGate: null as Promise<void> | null,
@@ -298,6 +301,7 @@ function serve({
     enabled: state.enabled,
     beta_available: betaAvailable,
     creator_controls: state.creatorControls,
+    slack_connection_available: true,
     mandate: "",
     permission_level: state.permissionLevel,
     ...(headerControls
@@ -424,6 +428,22 @@ function serve({
       return json(
         page(data, rows.length > data.length ? `cursor:${data[data.length - 1].id}` : null),
       );
+    }
+    if (path.startsWith(`${PROJECT}/connections/rules/`) && /^(POST|DELETE)$/.test(method)) {
+      const [id, verb] = path.slice(`${PROJECT}/connections/rules/`.length).split("/");
+      const rule = state.ruleRows.find((row) => row.id === id);
+      if (!rule) return json({ error: { code: "not_found", message: "Rule not found" } }, 404);
+      if (method === "DELETE") {
+        state.ruleRows = state.ruleRows.filter((row) => row !== rule);
+        return json({ object: "connection_rule", id, deleted: true });
+      }
+      if (verb === "repair" && state.repairFails)
+        return json({ error: { code: "conflict", message: "Repair unavailable" } }, 409);
+      // Repair leaves a usable watcher in its desired state; Pause and Resume change that state.
+      if (verb === "repair")
+        Object.assign(rule.health, { state: "healthy", action: null, reason: null });
+      else rule.desired_state = verb === "pause" ? "paused" : "active";
+      return json(rule);
     }
     if (path.endsWith("/reply-settings") && method === "PUT") {
       if (state.refuseReplySettings)
@@ -676,7 +696,7 @@ function serve({
           manager_task_id: "watcher-task",
           created_manager_task_id: "watcher-task",
           desired_state: "active",
-          manager_state: "active",
+          health: HEALTHY,
           ...REPLIES,
         };
         state.links.push(link);
@@ -695,7 +715,10 @@ function serve({
               manager_task_id: "repaired-watcher",
               created_manager_task_id: "repaired-watcher",
               desired_state: link.desired_state ?? "active",
-              manager_state: link.desired_state === "paused" ? "paused" : "lead_not_started",
+              health:
+                link.desired_state === "paused"
+                  ? PAUSED
+                  : { ...HEALTHY, state: "lead_not_started", action: "delivery_recovery" },
             }
           : link,
       );
@@ -706,7 +729,9 @@ function serve({
       const id = parts.at(-2);
       const desired = parts.at(-1) === "pause" ? "paused" : "active";
       state.links = state.links.map((link) =>
-        link.id === id ? { ...link, desired_state: desired, manager_state: desired } : link,
+        link.id === id
+          ? { ...link, desired_state: desired, health: desired === "paused" ? PAUSED : HEALTHY }
+          : link,
       );
       return json(state.links.find((link) => link.id === id));
     }
@@ -1268,27 +1293,18 @@ function mountBoard() {
   );
 }
 
-it("shows Slack as read-only for an owner without creator controls", async () => {
-  const server = serve({ links: [slackLink("channel-link", "C0123ABCD", "project-updates")] });
-  server.creatorControls = false;
+it("keeps Slack controls for the owner when creator_controls is false", async () => {
+  serve({ links: [slackLink("channel-link", "C0123ABCD", "project-updates")] });
   mount(
-    <FactoryConnectionsMenu
-      projectId={PROJECT_ID}
-      projectName="Payments"
-      initialStage={STAGES[0]}
-      owner
-      creatorControls={false}
-      slackAvailable
-    />,
+    watcherPage(),
     projectConnectionPath("Payments", PROJECT_ID, "slack", "channel-link"),
     CONNECTIONS_INFO,
   );
   const dialog = await screen.findByRole("dialog", { name: "Connections · Slack" });
-  await within(dialog).findByText("#project-updates");
+  await within(dialog).findByRole("button", { name: "Disconnect #project-updates" });
   expect(
-    within(dialog).getByText("Connection settings are read-only for your project role."),
-  ).toBeVisible();
-  expect(within(dialog).queryByRole("button", { name: /Link channel|Disconnect/ })).toBeNull();
+    within(dialog).queryByText("Connection settings are read-only for your project role."),
+  ).toBeNull();
 });
 
 // A closed menu never reads; every provider shares the same bounded summary.
@@ -1561,26 +1577,61 @@ async function mountBoardConnections(taskRows: Record<string, unknown>[]) {
   return { server, view };
 }
 
-it("opens Jira setup from its page without saving", async () => {
-  const { server } = await mountBoardConnections([]);
-  fireEvent.click(
-    within(await screen.findByRole("region", { name: "Jira" })).getByRole("button", {
-      name: "Open",
-    }),
-  );
-  const connectionPage = await screen.findByRole("dialog", { name: "Connections · Jira" });
-  expect(within(connectionPage).getByRole("link", { name: "Account settings" })).toHaveAttribute(
-    "href",
-    "/settings/mcp",
-  );
-  fireEvent.click(within(connectionPage).getByRole("button", { name: "Set up automation" }));
-  const dialog = await screen.findByRole("dialog", { name: "New automation" });
-  fireEvent.click(within(dialog).getByRole("button", { name: /Advanced settings/ }));
-  expect(await within(dialog).findByTestId("task-project-trigger")).toHaveTextContent("Payments");
-  expect(server.requests.some((request) => request.startsWith("POST"))).toBe(false);
-  fireEvent.keyDown(dialog, { key: "Escape" });
-  await waitFor(() => expect(screen.getByRole("button", { name: "Connections" })).toHaveFocus());
-});
+it.each([
+  ["Manager", false, LEVEL_MANAGE, true, true, false],
+  ["Editor", false, LEVEL_EDIT, false, false, false],
+  ["Manager without creator controls", false, LEVEL_MANAGE, false, false, false],
+  ["degraded owner", true, LEVEL_MANAGE, false, true, true],
+  ["older-server owner", true, LEVEL_MANAGE, undefined, true, true],
+  ["older-server non-owner", false, LEVEL_MANAGE, undefined, false, false],
+] as const)(
+  "opens the Jira page according to creator controls for %s",
+  async (_, owner, level, creatorControls, editable, canSetUp) => {
+    const server = serve();
+    server.ownedProjects = owner ? server.ownedProjects : [];
+    server.permissionLevel = level;
+    server.creatorControls = creatorControls;
+    server.ruleRows = [connectionRule("jira", editable)];
+    await resolveIdentity();
+    mount(watcherPage(), `/projects/Payments?projectId=${PROJECT_ID}`, CONNECTIONS_INFO);
+    fireEvent.click(await screen.findByRole("button", { name: "Connections" }));
+    const jira = await screen.findByRole("region", { name: "Jira" });
+    expect(!!screen.queryByText("Connection settings are read-only for your project role.")).toBe(
+      !editable,
+    );
+    fireEvent.click(within(jira).getByRole("button", { name: "Open" }));
+    const connectionPage = await screen.findByRole("dialog", { name: "Connections · Jira" });
+    expect(
+      !!within(connectionPage).queryByText(
+        "Connection settings are read-only for your project role.",
+      ),
+    ).toBe(!editable);
+    // Creating the automation saves to POST /v1/scheduled-tasks, which loads only owned projects.
+    if (!canSetUp) {
+      expect(
+        within(connectionPage).queryByRole("button", { name: "Set up automation" }),
+      ).toBeNull();
+      return;
+    }
+    expect(within(connectionPage).getByRole("link", { name: "Account settings" })).toHaveAttribute(
+      "href",
+      "/settings/mcp",
+    );
+    fireEvent.click(within(connectionPage).getByRole("button", { name: "Set up automation" }));
+    const dialog = await screen.findByRole("dialog", { name: "New automation" });
+    expect(within(dialog).getByLabelText("Automation title")).toHaveValue(
+      "Jira intake for Payments",
+    );
+    expect(
+      within(dialog).getByTestId<HTMLTextAreaElement>("task-trigger-instructions").value,
+    ).toContain('initial stage "Open" (stage_id "open")');
+    fireEvent.click(within(dialog).getByRole("button", { name: /Advanced settings/ }));
+    expect(await within(dialog).findByTestId("task-project-trigger")).toHaveTextContent("Payments");
+    expect(server.requests.some((request) => request.startsWith("POST"))).toBe(false);
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Connections" })).toHaveFocus());
+  },
+);
 
 it("hands the Connections menu off to Slack channel links and keeps settings free of them", async () => {
   const { view, server } = await mountBoardConnections([
@@ -5278,12 +5329,7 @@ it.each([true, false])(
       ),
     ).toBe(!canManage);
     expect(Boolean(within(slack).queryByRole("button", { name: "Link channel" }))).toBe(canManage);
-    if (!canManage) {
-      expect(
-        within(slack).queryByRole("button", { name: /Disconnect|Pause|Resume|Repair/ }),
-      ).toBeNull();
-      return;
-    }
+    if (!canManage) return;
     const input = within(slack).getByRole("textbox", { name: "Channel link or ID" });
     fireEvent.change(input, { target: { value: "C0EXAMPLE" } });
     server.slackLinkError = "Invite @omni to the channel, then link it";
@@ -5303,7 +5349,7 @@ it.each([true, false])(
     fireEvent.click(within(slack).getByRole("button", { name: "Resume C0EXAMPLE" }));
     await within(slack).findByRole("button", { name: "Pause C0EXAMPLE" });
     Object.assign(server.links[0], {
-      manager_state: "needs_repair",
+      health: NEEDS_REPAIR,
       post_as_bot: true,
       post_as_bot_available: false,
     });
@@ -5328,6 +5374,7 @@ it.each([true, false])(
         within(slack).getByRole("button", { name: "Save reply settings for C0EXAMPLE" }),
       ).toBeDisabled(),
     );
+    expect(ask).toBeChecked();
     expect(server.calls).toContainEqual(
       expect.objectContaining({
         method: "PUT",
@@ -5347,11 +5394,12 @@ it.each([true, false])("falls back to owner-only Slack management, owner=%s", as
     links: [
       {
         ...slackLink("channel-link", "C0EXAMPLE", null),
-        desired_state: "active",
-        manager_state: "needs_repair",
+        // As the server sends it: only a manager gets the action.
+        health: owner ? NEEDS_REPAIR : { state: "needs_repair" },
       },
     ],
   });
+  server.creatorControls = undefined;
   if (!owner) server.ownedProjects = [];
   mount(
     watcherPage(),
@@ -5448,6 +5496,7 @@ function slackLink(id: string, channelId: string, name: string | null): SlackLin
     channel_name: name,
     linked_by: "owner@example.com",
     linked_at: 1,
+    desired_state: "active",
     ...REPLIES,
   };
 }
@@ -5459,7 +5508,7 @@ it("saves Slack reply settings and shows what the server stored", async () => {
     links: [
       {
         ...slackLink("channel-link", "C0123ABCD", "project-updates"),
-        manager_state: "active",
+        health: HEALTHY,
         ask_ticket_link: true,
         post_as_bot: true,
         post_as_bot_available: true,
@@ -5538,7 +5587,7 @@ it("repairs failed provisioning without losing Pause", async () => {
     manager_task_id: "original-task",
     created_manager_task_id: "original-task",
     desired_state: "paused" as const,
-    manager_state: "needs_repair" as const,
+    health: NEEDS_REPAIR,
   };
   const server = serve({ links: [current], repairFails: true });
   mount(<ConnectionsView />, undefined, CONNECTIONS_INFO);
@@ -5566,9 +5615,7 @@ describe("Slack manager replica routing", () => {
     const recorded = serve({
       routingRefusals: 1,
       links:
-        action === "repair"
-          ? [{ ...slackLink("one", "C0FIRST", null), manager_state: "needs_repair" }]
-          : [],
+        action === "repair" ? [{ ...slackLink("one", "C0FIRST", null), health: NEEDS_REPAIR }] : [],
     }).calls;
     mount(<ConnectionsView />, undefined, CONNECTIONS_INFO);
     await openSlackConnections();
@@ -5639,6 +5686,7 @@ it("keeps mixed PR links usable while GitLab status fails and recovers", async (
 });
 
 const WATCHER_PROVIDERS = ["slack", "jira", "linear", "github", "pagerduty"] as const;
+const UNVERIFIED = "This automation is managed by a connection. Use Connections to manage it.";
 function managedWatcherRow(provider: (typeof WATCHER_PROVIDERS)[number]) {
   const prompt = encodeTriggerPrompt(
     {
@@ -5666,6 +5714,7 @@ function managedWatcherRow(provider: (typeof WATCHER_PROVIDERS)[number]) {
       project_id: PROJECT_ID,
       connection_id: "connection-1",
       watcher: "current",
+      message: `This automation is run by the project's demo ${provider} connection.`,
       slack_channel_id: provider === "slack" ? "C0DEMO" : null,
       run_blocked_reason: "Manage this watcher from Connections.",
     },
@@ -5686,53 +5735,69 @@ function inOrder<Value>(values: readonly Value[], visit: (value: Value) => Promi
   return values.reduce((previous, value) => previous.then(() => visit(value)), Promise.resolve());
 }
 
-it.each([
-  ...WATCHER_PROVIDERS.flatMap((provider) =>
-    (["menu", "detail"] as const).flatMap((surface) =>
-      (["active", "paused"] as const).flatMap((state) =>
-        ["verified", "unverified"].map((ownership) => ({
-          provider,
-          surface,
-          state,
-          ownership,
-          viewerRole: "owner",
-        })),
+it.each(
+  [
+    ...WATCHER_PROVIDERS.flatMap((provider) =>
+      (["menu", "detail"] as const).flatMap((surface) =>
+        (["active", "paused"] as const).flatMap((state) =>
+          ["verified", "unverified"].map((ownership) => ({
+            provider,
+            surface,
+            state,
+            ownership,
+            viewerRole: "owner",
+          })),
+        ),
       ),
     ),
-  ),
-  {
-    provider: "jira" as const,
-    surface: "context" as const,
-    state: "active",
-    ownership: "verified",
-    viewerRole: "owner",
-  },
-  ...["verified", "unverified"].map((ownership) => ({
-    provider: "jira" as const,
-    surface: "detail" as const,
-    state: "active",
-    ownership,
-    viewerRole: "viewer",
-  })),
-  ...(["menu", "context"] as const).map((surface) => ({
-    provider: "jira" as const,
-    surface,
-    state: "active",
-    ownership: "verified",
-    viewerRole: "viewer",
-  })),
-])(
-  "locks $ownership $provider actions on $surface for $viewerRole when $state without extra reads",
-  async ({ provider, surface, state, ownership, viewerRole }) => {
+    {
+      provider: "jira" as const,
+      surface: "context" as const,
+      state: "active",
+      ownership: "verified",
+      viewerRole: "owner",
+    },
+    ...["verified", "unverified"].map((ownership) => ({
+      provider: "jira" as const,
+      surface: "detail" as const,
+      state: "active",
+      ownership,
+      viewerRole: "viewer",
+    })),
+    ...(["menu", "context"] as const).map((surface) => ({
+      provider: "jira" as const,
+      surface,
+      state: "active",
+      ownership: "verified",
+      viewerRole: "viewer",
+    })),
+    // An older server sends ownership without its sentence; the lock still applies.
+    ...(["menu", "detail"] as const).flatMap((surface) =>
+      ["verified", "unverified"].map((ownership) => ({
+        provider: "jira" as const,
+        surface,
+        state: "active",
+        ownership,
+        viewerRole: "owner",
+        olderServer: true,
+      })),
+    ),
+  ].map((entry) => ({ olderServer: false, ...entry })),
+)(
+  "locks $ownership $provider actions on $surface for $viewerRole when $state, older server $olderServer",
+  async ({ provider, surface, state, ownership, viewerRole, olderServer }) => {
     const server = serve();
     const user = userEvent.setup();
     const row = managedWatcherRow(provider);
+    const managedBy =
+      ownership === "unverified" ? { kind: "unverified", message: UNVERIFIED } : row.managed_by;
+    const { message: _message, ...withoutMessage } = managedBy;
     server.taskRows = [
       {
         ...row,
         state,
         viewer_role: viewerRole,
-        managed_by: ownership === "unverified" ? { kind: "unverified" } : row.managed_by,
+        managed_by: olderServer ? withoutMessage : managedBy,
       },
     ];
     const detail = surface === "detail";
@@ -5782,9 +5847,11 @@ it.each([
       ) {
         control.focus();
         expect(control).toHaveAccessibleDescription(
-          viewerRole === "owner"
-            ? `This automation is run by the project's ${triggerServiceName(provider)} connection. Use Connections to pause, resume, repair or disconnect it.`
-            : `This automation is run by the project's ${triggerServiceName(provider)} connection. Ask the project owner to manage it.`,
+          viewerRole !== "owner"
+            ? "This automation is managed by a connection. Ask the project owner to manage it."
+            : olderServer
+              ? UNVERIFIED
+              : row.managed_by.message,
         );
       }
       const target = detail ? control.parentElement! : control;
@@ -5797,7 +5864,7 @@ it.each([
         expect(screen.getByRole("tooltip")).not.toHaveTextContent("Connections");
       }
       if (ownership === "unverified" && viewerRole === "owner")
-        expect(screen.getByRole("tooltip")).toHaveTextContent(MANAGED_CONNECTION_MESSAGE);
+        expect(screen.getByRole("tooltip")).toHaveTextContent(UNVERIFIED);
       await user.keyboard("{Escape}");
       if (
         provider === "jira" &&
@@ -5872,14 +5939,16 @@ it.each(
 
 it("treats a future ownership kind as unverified without adding detail controls", async () => {
   const server = serve();
-  server.taskRows = [{ ...managedWatcherRow("jira"), managed_by: { kind: "future" } }];
+  server.taskRows = [
+    { ...managedWatcherRow("jira"), managed_by: { kind: "future", message: UNVERIFIED } },
+  ];
   mount(watcherPage(), "/tasks/managed-watcher", CONNECTIONS_INFO);
   const edit = await screen.findByTestId("task-detail-edit");
   expect(edit).toBeDisabled();
   expect(screen.queryByTestId("task-detail-clone")).toBeNull();
   const user = userEvent.setup();
   await user.click(edit.parentElement!);
-  expect(await screen.findByText(MANAGED_CONNECTION_MESSAGE)).toBeVisible();
+  expect(await screen.findByText(UNVERIFIED)).toBeVisible();
   expect(server.requests.filter((request) => /^(POST|PATCH|DELETE) /.test(request))).toEqual([]);
 });
 
@@ -6127,7 +6196,8 @@ it.each(
   }
   // Row states, disclosure and refresh rules are shared; Jira covers them once.
   if (provider !== "jira") return;
-  expect(within(connectionPage).queryByText(/Connect a host/)).toBeNull();
+  // The server sends a rule's repair action only to a caller who may manage it.
+  expect(Boolean(within(connectionPage).queryByText(/Connect a host/))).toBe(owner);
   expect(row.getByText("Paused · Needs repair")).toBeVisible();
   expect(within(connectionPage).getByText("Active")).toBeVisible();
   expect(within(connectionPage).getByText("Paused", { exact: true })).toBeVisible();
@@ -6204,7 +6274,7 @@ it("shows a rule the summary doesn't list, and keeps its first page while retryi
   );
   const connectionPage = await screen.findByRole("dialog", { name: "Connections · Jira" });
   await within(connectionPage).findByText("Demo jira connection-1");
-  expect(within(connectionPage).queryByText(/Connect a host, then repair/)).toBeNull();
+  expect(within(connectionPage).getByText(/Connect a host, then repair/)).toBeVisible();
   expect(within(connectionPage).getByText("Paused · Needs repair")).toBeVisible();
   expect(within(connectionPage).queryByText("Demo jira connection-2")).toBeNull();
   expect(
@@ -6319,7 +6389,7 @@ it.each(["slack", "jira"] as const)(
     if (provider === "slack") {
       server.missingLinks = false;
       const link = slackLink("unknown", "C0DEMO", "unknown");
-      Object.assign(link, { manager_state: "future_state" });
+      Object.assign(link, { desired_state: "future_state", health: { state: "future_health" } });
       server.links = [link];
     } else {
       server.ruleFailureAfter = undefined;
@@ -6346,7 +6416,7 @@ it.each(["slack", "jira"] as const)(
 
 it("hides unknown rule codes and uses the shared repair sentence for Slack", async () => {
   const server = serve({
-    links: [{ ...slackLink("repair", "C0DEMO", "demo"), manager_state: "needs_repair" }],
+    links: [{ ...slackLink("repair", "C0DEMO", "demo"), health: NEEDS_REPAIR }],
   });
   const rule = connectionRule("jira");
   rule.desired_state = "future_state";
@@ -6368,8 +6438,63 @@ it("hides unknown rule codes and uses the shared repair sentence for Slack", asy
       name: "Open",
     }),
   );
-  expect(await screen.findByText("Needs repair")).toBeVisible();
+  expect(await screen.findByText("Active · Needs repair")).toBeVisible();
   expect(
     screen.getByText("Connect a host, then repair the watcher. Repair keeps it paused or active."),
   ).toBeVisible();
 });
+
+// The server's can_manage decides a rule's buttons: a team project's Manager gets them
+// without owning the project, and a reader gets none.
+it.each([true, false])(
+  "pauses, repairs and disconnects a rule with the shared buttons, canManage=%s",
+  async (canManage) => {
+    const server = serve();
+    server.permissionLevel = canManage ? LEVEL_MANAGE : LEVEL_READ;
+    server.creatorControls = canManage;
+    const rule = connectionRule("jira", canManage);
+    if (rule.can_manage) rule.health.reason = "The watcher didn't finish starting.";
+    server.ruleRows = [rule];
+    mount(
+      <FactoryConnectionsMenu
+        projectId={PROJECT_ID}
+        projectName="Payments"
+        initialStage={STAGES[0]}
+        owner={false}
+        creatorControls={canManage}
+      />,
+      projectConnectionPath("Payments", PROJECT_ID, "jira", rule.id),
+      CONNECTIONS_INFO,
+    );
+    const dialog = await screen.findByRole("dialog", { name: "Connections · Jira" });
+    const name = rule.source_label;
+    const row = within((await within(dialog).findByText(name)).closest("li")!);
+    expect(
+      Boolean(
+        within(dialog).queryByText("Connection settings are read-only for your project role."),
+      ),
+    ).toBe(!canManage);
+    if (!canManage) {
+      expect(row.queryByRole("button", { name: /Pause|Resume|Repair|Disconnect/ })).toBeNull();
+      return;
+    }
+    expect(row.getByText(/Connect a host, then repair/)).toBeVisible();
+    fireEvent.click(row.getByText("Connection details", { exact: true }));
+    expect(row.getByText("The watcher didn't finish starting.")).toBeVisible();
+    fireEvent.click(row.getByRole("button", { name: `Resume ${name}` }));
+    await waitFor(() => expect(row.getByRole("button", { name: `Pause ${name}` })).toBeEnabled());
+    expect(row.getByText("Active · Needs repair")).toBeVisible();
+    server.repairFails = true;
+    fireEvent.click(row.getByRole("button", { name: `Repair ${name}` }));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      "Not saved: Repair unavailable",
+    );
+    server.repairFails = false;
+    fireEvent.click(row.getByRole("button", { name: `Repair ${name}` }));
+    await waitFor(() => expect(row.queryByRole("button", { name: `Repair ${name}` })).toBeNull());
+    expect(row.queryByText(/Connect a host/)).toBeNull();
+    expect(within(dialog).queryByRole("alert")).toBeNull();
+    fireEvent.click(row.getByRole("button", { name: `Disconnect ${name}` }));
+    expect(await within(dialog).findByText("No connections configured.")).toBeVisible();
+  },
+);
